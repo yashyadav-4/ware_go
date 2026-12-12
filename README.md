@@ -68,7 +68,7 @@ Every architectural claim made by Ware_Go is validated by automated, reproducibl
                         │  ┌──────────────────┐ ┌────────────────┐  │
                         │  │ Semaphore Limit  │ │  Idempotency   │  │
                         │  │ (100 concurrency │ │  (SHA-256 Key  │  │
-                        │  │  + 150ms wait)   │ │  Replay Cache) │  │
+                        │  │  + 100ms wait)   │ │  Replay Cache) │  │
                         │  └──────────────────┘ └────────────────┘  │
                         │  ┌──────────────────┐ ┌────────────────┐  │
                         │  │ Prometheus /metric│ │ Live /debug/   │  │
@@ -95,7 +95,7 @@ Every architectural claim made by Ware_Go is validated by automated, reproducibl
       │ │  Optimistic CAS  │ │   │  • transactional outbox │   │  • Structured JSON      │
       │ │ (Version+Jitter) │ │   │  • inventory_audit_log  │   │    transfer proposals   │
       │ ├──────────────────┤ │   │  • rebalance_proposals  │   │  • Operational rationale│
-      │ │  Atomic Cond.    │ │   │  • idempotency_keys     │   └────────────┬────────────┘
+      │ │  Atomic Cond.    │ │   │  • idempotency_key      │   └────────────┬────────────┘
       │ │(WHERE avail>=N)  │ │   └────────────┬────────────┘                │
       │ └──────────────────┘ │                │                             │
       └──────────┬───────────┘                │ (Cache-aside / Rate track)  │ (Stateful Write)
@@ -144,7 +144,7 @@ Ware_Go implements the **Strategy Pattern**, exposing three distinct engines beh
 #### Dynamic Contention Escalation
 The `AdaptiveStrategy` dispatcher automatically selects the optimal strategy at runtime:
 1. **Single-Item Fast Path**: Single-item orders bypass reads and execute via the lock-free Atomic conditional strategy.
-2. **Velocity-Based Escalation**: The system tracks request velocity individually per SKU in Redis using sliding-window counters (`INCR contention:<sku>` + `EXPIRE 1s`). When request frequency for a specific product exceeds **10 requests/second per SKU** (rather than a global platform threshold), multi-item transactions for that product are automatically escalated to **Pessimistic locking** (`SELECT ... FOR UPDATE`), while low-contention items continue using lock-free Optimistic CAS.
+2. **Velocity-Based Escalation**: The system tracks request velocity individually per SKU in Redis using sliding-window counters (`INCR rate:sku:<sku>` + `EXPIRE 1s`). When request frequency for a specific product exceeds **10 requests/second per SKU** (rather than a global platform threshold), multi-item transactions for that product are automatically escalated to **Pessimistic locking** (`SELECT ... FOR UPDATE`), while low-contention items continue using lock-free Optimistic CAS.
 3. **Explicit Override**: Specific locking strategies can be pinned for benchmarking or testing via context: `context.WithValue(ctx, StrategyOverrideKey, "pessimistic")`.
 
 ---
@@ -178,8 +178,9 @@ Ware_Go resolves this using the **Transactional Outbox Pattern**:
 - **Lock-Free Parallelism**: Relay workers query using `SELECT ... FOR UPDATE SKIP LOCKED`. Multiple relay instances partition the table concurrently without lock contention.
 - **Partial Index Optimization**: Over time, millions of events reach `PUBLISHED`. To prevent full-table scans, PostgreSQL uses a partial index:
   ```sql
-  CREATE INDEX idx_outbox_pending ON outbox (created_at ASC) 
-  WHERE status IN ('PENDING', 'PROCESSING');
+  CREATE INDEX IF NOT EXISTS idx_outbox_status_created
+      ON outbox(status, created_at)
+      WHERE status IN ('PENDING', 'PROCESSING');
   ```
   The index stays minuscule (kilobytes), fits entirely in CPU L3 cache, and delivers sub-millisecond FIFO polling.
 - **Crash Recovery & Dead-Letter Handling**: If a worker crashes mid-stream, rows stuck in `PROCESSING` for $>30\text{s}$ are automatically reclaimed back to `PENDING`. After 5 consecutive delivery failures, events are moved to `FAILED` status with an error log to prevent pipeline blockage.
@@ -201,7 +202,7 @@ $$\text{Cost} = 0.7 \times \left(\frac{D}{D_{\max}}\right) + 0.3 \times \left(1.
 
 ### 4. Autonomous Reservation Reaper (Zombie Stock Reclamation)
 
-When customers add flash-sale items to their cart, inventory is reserved for a bounded window (default: 15 minutes, or 2 seconds in fast-TTL tests). If the checkout is abandoned, that inventory becomes "zombie stock," unavailable to paying customers.
+When customers add flash-sale items to their cart, inventory is reserved for a bounded window (default: 10 minutes, or configurable via `ttl_seconds` such as 2 seconds in fast-TTL tests). If the checkout is abandoned, that inventory becomes "zombie stock," unavailable to paying customers.
 
 The **Reaper Daemon** runs continuously in the background:
 1. Scans `orders` for `status = 'RESERVED' AND expires_at < NOW()` using `FOR UPDATE SKIP LOCKED` in batches of 100.
@@ -242,12 +243,15 @@ case sem <- struct{}{}:
     defer func() { <-sem; metrics.SemaphoreActiveSlots.Dec() }()
     next.ServeHTTP(w, r)
 
-case <-time.After(150 * time.Millisecond):
-    // Overload: wait queue exceeded 150ms bounded window
+case <-time.After(100 * time.Millisecond):
+    // Overload: wait queue exceeded 100ms bounded window
     metrics.SemaphoreRejectionsTotal.Inc()
+    w.Header().Set("Content-Type", "application/json")
     w.Header().Set("Retry-After", "1")
     w.WriteHeader(http.StatusServiceUnavailable) // 503
-    json.NewEncoder(w).Encode(map[string]string{"error": "server overloaded, please retry"})
+    json.NewEncoder(w).Encode(map[string]string{
+        "error": "server is at maximum capacity; load shedding active",
+    })
 
 case <-r.Context().Done():
     // Client disconnected before slot freed
@@ -256,7 +260,7 @@ case <-r.Context().Done():
 ```
 
 - **Capacity**: Caps active database-competing goroutines to **100 concurrent slots**.
-- **Bounded Queue**: Requests wait up to **150ms** for a slot to free.
+- **Bounded Queue**: Requests wait up to **100ms** for a slot to free.
 - **Graceful Load Shedding**: Overflow traffic is dropped cleanly with `503 Service Unavailable` and `Retry-After: 1`. PostgreSQL connection pools are protected, keeping database throughput at maximum efficiency throughout the spike.
 
 ---
@@ -347,7 +351,7 @@ RUN apk --no-cache add ca-certificates curl && \
 COPY --from=builder /app/warego-server /app/warego-server
 USER appuser
 EXPOSE 8080
-HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
+HEALTHCHECK --interval=5s --timeout=3s --retries=3 \
   CMD curl -f http://localhost:8080/healthz || exit 1
 ENTRYPOINT ["/app/warego-server"]
 ```
@@ -412,11 +416,11 @@ The database schema is organized across three versioned migrations applied in or
 └──────────────────┘                                  │ created_at (TIMESTAMPTZ│
                                                       └────────────────────────┘
 ┌──────────────────┐       ┌──────────────────┐       ┌────────────────────────┐
-│      outbox      │       │ idempotency_keys │       │  rebalance_proposals   │
+│      outbox      │       │ idempotency_key  │       │  rebalance_proposals   │
 │──────────────────│       │──────────────────│       │────────────────────────│
-│ id (UUID PK)     │       │ key (VARCHAR PK) │       │ id (BIGSERIAL PK)      │
+│ id (UUID PK)     │       │ key (VARCHAR PK) │       │ id (UUID PK)           │
 │ aggregate_type   │       │ request_hash     │       │ status (PENDING/EXEC)  │
-│ aggregate_id     │       │ state (ENUM)     │       │ analysis (TEXT)        │
+│ aggregate_id     │       │ state (VARCHAR)  │       │ analysis (TEXT)        │
 │ event_type       │       │ response_status  │       │ proposals_json (JSONB) │
 │ payload (JSONB)  │       │ response_body    │       │ created_at (TZ)        │
 │ status (ENUM)    │       │ created_at       │       │ executed_at (TZ)       │
@@ -425,7 +429,7 @@ The database schema is organized across three versioned migrations applied in or
 └──────────────────┘
 ```
 
-- **`migrations/001_init.sql`**: Core entities (`warehouses`, `products`, `inventory_items`, `orders`, `order_items`, `inventory_audit_log`, `idempotency_keys`). Enforces non-negative inventory constraints (`CHECK (available_qty >= 0)`) at the PostgreSQL storage kernel layer.
+- **`migrations/001_init.sql`**: Core entities (`warehouses`, `products`, `inventory_items`, `orders`, `order_items`, `inventory_audit_log`, `idempotency_key`). Enforces non-negative inventory constraints (`CHECK (available_qty >= 0)`) at the PostgreSQL storage kernel layer.
 - **`migrations/002_outbox.sql`**: Transactional outbox table with partial index for lock-free streaming (`WHERE status IN ('PENDING', 'PROCESSING')`).
 - **`migrations/003_rebalance.sql`**: AI rebalancing proposals ledger with status tracking and index on `status`.
 
@@ -490,7 +494,7 @@ All application endpoints are served under `/api/v1` (with system endpoints at r
 ### System & Observability
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/healthz` | Deep health check (verifies PostgreSQL, Redis, and broker reachability). |
+| `GET` | `/healthz` | Deep health check (verifies PostgreSQL and Redis reachability). |
 | `GET` | `/metrics` | Prometheus metrics scrape target. |
 | `GET` | `/debug/pprof/*` | Go runtime profiler index (CPU, heap, goroutine, mutex). |
 
@@ -507,6 +511,7 @@ All application endpoints are served under `/api/v1` (with system endpoints at r
 | `GET` | `/api/v1/inventory/{sku}` | Queries multi-warehouse stock summary (`X-Cache: HIT` / `MISS`). |
 | `POST` | `/api/v1/products` | Registers a new product SKU in the catalog. |
 | `GET` | `/api/v1/products` | Lists all catalog products. |
+| `GET` | `/api/v1/products/{sku}` | Fetches a single product by SKU. |
 | `POST` | `/api/v1/warehouses` | Registers a warehouse with geographic coordinates. |
 | `GET` | `/api/v1/warehouses` | Lists all active fulfillment centers. |
 
@@ -760,8 +765,6 @@ docker compose -f docker-compose.prod.yml logs -f app
 | `KAFKA_BROKERS` | `localhost:19092` | Kafka / Redpanda bootstrap broker socket |
 | `GEMINI_API_KEY` | `""` | Google Gemini API Key for autonomous inventory intelligence |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model identifier (15 RPM / 500 RPD developer tier) |
-| `SEMAPHORE_LIMIT`| `100` | Maximum concurrent in-flight database requests |
-| `REAPER_INTERVAL_MS`| `1000` | Polling frequency for zombie stock reclamation daemon |
 
 ---
 
